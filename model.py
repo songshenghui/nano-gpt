@@ -1,17 +1,31 @@
 import torch
 import torch.nn as nn
 from torch.nn import functional as F
+# 测试运行使用 可以在cpu上运行 loss 大约在 2.08
+#learning_rate = 1e-4
+#batch_size = 32
+#block_size = 32
+#eval_iters = 200
+#max_iters = 5000
+#eval_interval = 500
+#dropout = 0
+#n_embd = 32
+#n_head = 4
+#n_layer = 4
 
-learning_rate = 1e-3
-batch_size = 32
-block_size = 8
 
-eval_iters = 300
+###参数大约在 25M, 训练需要的显存 7G, loss  
+learning_rate = 3e-4
+batch_size = 64
+block_size = 256
+eval_iters = 200
 max_iters = 5000
 eval_interval = 500
-
-n_embd = 32
-device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+dropout = 0.2
+n_embd = 512
+n_head = 8
+n_layer = 8
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 #=============================
 torch.manual_seed(1337)
 
@@ -66,6 +80,7 @@ class Head(nn.Module):
         self.key = nn.Linear(n_embd, head_size, bias=False)
         self.register_buffer('tril', torch.tril(torch.ones(block_size,block_size)))#register_buffer：寄存器缓冲区。 tril 是下三角矩阵
 
+        self.dropout = nn.Dropout(dropout)
     def forward(self, x):
         B, T, C = x.shape
         k = self.key(x) # B, T, C
@@ -74,6 +89,7 @@ class Head(nn.Module):
         wei = q @ k.transpose(-2, -1) * C**-0.5 # (B, T, C) @ (B, C, T) -> (B, T, T)
         wei = wei.masked_fill(self.tril[:T, :T]==0, float('-inf'))#(B, T, T)
         wei = F.softmax(wei, dim=-1)
+        wei = self.dropout(wei)
         v = self.value(x)
         out = wei @ v
 
@@ -82,16 +98,17 @@ class Head(nn.Module):
 
 class MulitHeadAttention(nn.Module):
     #多头注意力
-    def __init__(self,num_head, head_size):
+    def __init__(self,num_heads, head_size):
         super().__init__()
-        self.heads = nn.ModuleList([Head(head_size) for _ in range(num_head)])
+        self.heads = nn.ModuleList([Head(head_size) for _ in range(num_heads)])
         self.proj = nn.Linear(n_embd, n_embd)#创建残差映射
+        self.dropout = nn.Dropout(dropout)
 
 
     # 将多个注意力的信息 进行拼接
     def forward(self, x):
         out = torch.cat([h(x) for h in self.heads], dim=-1)
-        out = self.proj(out)
+        out = self.dropout(self.proj(out))
         return out
     
 
@@ -104,6 +121,7 @@ class FeedFoward(nn.Module):
             nn.Linear(n_embd, 4 * n_embd),
             nn.ReLU(),
             nn.Linear(4 * n_embd, n_embd),# 再映射回 n_embd，方便进行残差相加 
+            nn.Dropout(dropout)
         )
     
     def forward(self, x):
@@ -115,15 +133,18 @@ class Block(nn.Module):
     def __init__(self, n_embd, n_head):
         super().__init__()
         head_size = n_embd//n_head
-        self.sa = MulitHeadAttention(n_embd,head_size)
+        self.sa = MulitHeadAttention(n_head,head_size)
         self.ffwd = FeedFoward(n_embd)
+        self.ln1 = nn.LayerNorm(n_embd)
+        self.ln2 = nn.LayerNorm(n_embd)
     
     def forward(self,x):
         #x = self.sa(x)
         #x = self.ffwd(x)
         #因为组合后网络变深 会使得模型参数更新困难所以添加 残差
-        x = x + self.sa(x)
-        x = x + self.ffwd(x)
+        x = x + self.sa(self.ln1(x))
+
+        x = x + self.ffwd(self.ln2(x))
         return x 
 
 
@@ -135,12 +156,13 @@ class BigramLanguageModel(nn.Module):
         #self.sa_head = Head(n_embd)
         #self.sa_heads = MulitHeadAttention(4, n_embd//4)
         #self.ffwd = FeedFoward(n_embd)
-        self.blocks = nn.Sequential(
-            Block(n_embd, n_head=4),
-            Block(n_embd, n_head=4),
-            Block(n_embd, n_head=4),
-            Block(n_embd, n_head=4),
-        )
+        self.blocks = nn.Sequential(*[Block(n_embd, n_head) for _ in range(n_layer)])
+        #self.blocks = nn.Sequential(
+        #    Block(n_embd, n_head),
+        #    Block(n_embd, n_head),
+        #    Block(n_embd, n_head),
+        #    Block(n_embd, n_head),)
+        self.ln_f = nn.LayerNorm(n_embd)
         self.lm_head = nn.Linear(n_embd, vocab_size)
 
 
@@ -153,7 +175,8 @@ class BigramLanguageModel(nn.Module):
         #x = self.sa_head(x)
         #x = self.sa_heads(x)
         x = self.blocks(x)
-        x = self.ffwd(x)
+        #x = self.ffwd(x)
+        x = self.ln_f(x)
         logits = self.lm_head(x) #(B,T,vocab_size)
 
         if targets is None:
@@ -199,6 +222,9 @@ class BigramLanguageModel(nn.Module):
 
 model = BigramLanguageModel(vocab_size)
 m = model.to(device)
+
+#print parameters
+print(sum(p.numel() for p in m.parameters())/1e6,"M")
 
 optimzer = torch.optim.AdamW(model.parameters(),lr = learning_rate)
 
